@@ -1,7 +1,7 @@
 FROM gcc:13 AS build
 WORKDIR /app
 COPY main.cpp .
-RUN g++ -std=c++17 -O2 -pthread main.cpp -o airtravel
+RUN g++ -std=c++17 -O2 -pthread -static-libstdc++ -static-libgcc main.cpp -o airtravel
 RUN mkdir data && cd data && for f in airlines airports routes; do curl -fsSLO https://raw.githubusercontent.com/jpatokal/openflights/master/data/$f.dat; done
 
 FROM debian:bookworm-slim
