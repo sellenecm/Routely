@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
@@ -404,6 +405,100 @@ static std::string apiAllAirlines() {
     return out + "]}";
 }
 
+// ---------------------------------------------------------------------
+//  Extension IV.2: One-hop report  (S -> X -> D, both legs nonstop)
+// ---------------------------------------------------------------------
+static double milesBetween(const Airport& a, const Airport& b) {
+    const double R = 3958.8, rad = 3.14159265358979323846 / 180.0;   // Earth radius in miles
+    double dLat = (b.latitude - a.latitude) * rad, dLon = (b.longitude - a.longitude) * rad;
+    double h = std::sin(dLat / 2) * std::sin(dLat / 2) +
+               std::cos(a.latitude * rad) * std::cos(b.latitude * rad) * std::sin(dLon / 2) * std::sin(dLon / 2);
+    return 2 * R * std::asin(std::sqrt(h));                            // haversine formula
+}
+
+static void airlineOf(const Route& r, std::string& code, std::string& name) {
+    if (r.airline >= 0) {
+        const Airline& a = DB.airlines[r.airline];
+        code = a.iata.empty() ? r.airlineCode : a.iata;
+        name = a.name;
+    } else { code = r.airlineCode; name = ""; }
+}
+
+static std::string apiOneHop(const std::string& from, const std::string& to, int& status) {
+    int s = findAirport(from), d = findAirport(to);
+    if (s < 0) { status = 404; return err("No airport with IATA code '" + upper(from) + "'"); }
+    if (d < 0) { status = 404; return err("No airport with IATA code '" + upper(to) + "'"); }
+    if (s == d) { status = 400; return err("Pick two different airports"); }
+
+    // Walk the graph from both ends: routes arriving at D, grouped by the airport they leave from (X)
+    std::unordered_map<int, std::vector<int>> intoD;
+    for (int ri : DB.routesOfAirport[d]) {
+        const Route& r = DB.routes[ri];
+        if (r.dst == d && r.src >= 0 && r.src != s && r.stops == 0) intoD[r.src].push_back(ri);
+    }
+    bool direct = false;
+    struct Pair { int r1, r2, x; double m1, m2; };
+    std::vector<Pair> pairs;
+    std::unordered_map<int, int> hubCount;
+    for (int ri : DB.routesOfAirport[s]) {
+        const Route& r = DB.routes[ri];
+        if (r.src != s || r.stops != 0 || r.dst < 0) continue;
+        if (r.dst == d) { direct = true; continue; }
+        auto it = intoD.find(r.dst);
+        if (it == intoD.end()) continue;
+        double m1 = milesBetween(DB.airports[s], DB.airports[r.dst]);
+        double m2 = milesBetween(DB.airports[r.dst], DB.airports[d]);
+        for (int r2 : it->second) { pairs.push_back({ri, r2, r.dst, m1, m2}); hubCount[r.dst]++; }
+    }
+    std::sort(pairs.begin(), pairs.end(), [](const Pair& a, const Pair& b) {
+        double ta = a.m1 + a.m2, tb = b.m1 + b.m2;
+        if (ta != tb) return ta < tb;
+        if (a.x != b.x) return DB.airports[a.x].iata < DB.airports[b.x].iata;
+        return DB.routes[a.r1].airlineCode < DB.routes[b.r1].airlineCode;
+    });
+
+    std::vector<std::pair<int, int>> hubs(hubCount.begin(), hubCount.end());
+    std::sort(hubs.begin(), hubs.end(), [&](const std::pair<int,int>& a, const std::pair<int,int>& b) {
+        if (a.second != b.second) return a.second > b.second;
+        return milesBetween(DB.airports[s], DB.airports[a.first]) + milesBetween(DB.airports[a.first], DB.airports[d]) <
+               milesBetween(DB.airports[s], DB.airports[b.first]) + milesBetween(DB.airports[b.first], DB.airports[d]);
+    });
+    if (hubs.size() > 5) hubs.resize(5);
+
+    const size_t LIMIT = 1500;
+    std::string out = "{\"src\":" + airportJson(DB.airports[s]) + ",\"dst\":" + airportJson(DB.airports[d]) +
+        ",\"directExists\":" + (direct ? "true" : "false") +
+        ",\"directMiles\":" + std::to_string((long)std::lround(milesBetween(DB.airports[s], DB.airports[d]))) +
+        ",\"viaCount\":" + std::to_string(hubCount.size()) +
+        ",\"totalPairs\":" + std::to_string(pairs.size()) + ",\"pairs\":[";
+    for (size_t i = 0; i < pairs.size() && i < LIMIT; ++i) {
+        const Pair& p = pairs[i];
+        const Airport& x = DB.airports[p.x];
+        std::string c1, n1, c2, n2;
+        airlineOf(DB.routes[p.r1], c1, n1);
+        airlineOf(DB.routes[p.r2], c2, n2);
+        if (i) out += ",";
+        out += "{\"via\":" + q(x.iata) + ",\"viaName\":" + q(x.name) + ",\"viaCity\":" + q(x.city) +
+               ",\"viaCountry\":" + q(x.country) +
+               ",\"airline1\":" + q(c1) + ",\"airline1Name\":" + q(n1) +
+               ",\"airline2\":" + q(c2) + ",\"airline2Name\":" + q(n2) +
+               ",\"miles1\":" + std::to_string((long)std::lround(p.m1)) +
+               ",\"miles2\":" + std::to_string((long)std::lround(p.m2)) +
+               ",\"miles\":" + std::to_string((long)std::lround(p.m1 + p.m2)) + "}";
+    }
+    out += "],\"hubs\":[";
+    for (size_t i = 0; i < hubs.size(); ++i) {
+        const Airport& x = DB.airports[hubs[i].first];
+        double m = milesBetween(DB.airports[s], x) + milesBetween(x, DB.airports[d]);
+        if (i) out += ",";
+        out += "{\"iata\":" + q(x.iata) + ",\"name\":" + q(x.name) + ",\"city\":" + q(x.city) +
+               ",\"country\":" + q(x.country) + ",\"latitude\":" + fmtDouble(x.latitude) +
+               ",\"longitude\":" + fmtDouble(x.longitude) + ",\"routes\":" + std::to_string(hubs[i].second) +
+               ",\"miles\":" + std::to_string((long)std::lround(m)) + "}";
+    }
+    return out + "]}";
+}
+
 static std::string apiAllAirports() {
     std::string out = "{\"rows\":[";
     for (size_t i = 0; i < DB.airportsSortedByIata.size(); ++i) {
@@ -447,7 +542,7 @@ static std::string codePage(const std::string& src) {
     return std::string(
         "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
-        "<title>Source Code · SkyIndex</title><style>"
+        "<title>Source Code · Routely</title><style>"
         "body{margin:0;font:15px -apple-system,system-ui,sans-serif;background:#fff;color:#141414}"
         ".bar{position:sticky;top:0;display:flex;gap:12px;align-items:center;flex-wrap:wrap;color:#141414;padding:16px 28px;background:rgba(255,255,255,.95);border-bottom:1px solid #ececec}"
         ".bar a{color:#fff;text-decoration:none;background:#141414;border:1px solid #141414;padding:9px 16px;font-size:11.5px;letter-spacing:.16em;text-transform:uppercase}"
@@ -467,7 +562,8 @@ static std::string codePage(const std::string& src) {
 static const char* INDEX_HTML = R"HTML(<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SkyIndex · OpenFlights Air Travel Database</title>
+<title>Routely · OpenFlights Air Travel Database</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23141414' d='M21 16v-2l-8-5V3.5a1.5 1.5 0 0 0-3 0V9l-8 5v2l8-2.5V19l-2 1.5V22l3.5-1 3.5 1v-1.5L13 19v-5.5z'/%3E%3C/svg%3E">
 <style>
  :root{--bg:#ffffff;--card:#ffffff;--ink:#141414;--muted:#8a8a8a;--line:#ececec;--soft:#fafafa;--pink:#e7a1b8;--pink-ink:#c2577d;--good:#3d8b6a;--bad:#b4473f}
@@ -561,11 +657,35 @@ static const char* INDEX_HTML = R"HTML(<!DOCTYPE html>
  .tab{display:none}.tab.on{display:block}
  footer{max-width:1100px;margin:0 auto 40px;padding:24px 0 0;color:var(--muted);font-size:11px;letter-spacing:.16em;text-transform:uppercase;border-top:1px solid var(--line);display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px}
  @media (max-width:640px){.hero{padding:36px 0 28px}.hero .inner{padding:0 20px}footer{margin:0 20px 30px}.hero h1{font-size:40px}.tabs,main,footer{padding-left:20px;padding-right:20px}.tabs{gap:18px}.grid2{grid-template-columns:1fr;gap:20px}.pass{grid-template-columns:1fr;gap:12px}.stats{gap:28px}}
+ /* one-stop trips */
+ .hop-form{display:flex;gap:18px;align-items:flex-end;flex-wrap:wrap}
+ .field label{display:block;font-size:10.5px;letter-spacing:.2em;text-transform:uppercase;color:var(--muted);margin-bottom:4px}
+ .hop-arrow{font-size:20px;color:var(--muted);padding-bottom:10px}
+ .swap{padding:9px 12px;font-size:15px;letter-spacing:0}
+ .answer{margin-top:30px;display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:20px;padding:22px 0;border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
+ .answer b{display:block;font-weight:300;font-size:30px;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
+ .answer span{font-size:10.5px;letter-spacing:.2em;text-transform:uppercase;color:var(--muted)}
+ .answer .pinkn b{color:var(--pink-ink)}
+ .h3{margin:34px 0 12px;font-size:10.5px;letter-spacing:.22em;text-transform:uppercase;color:var(--muted)}
+ .hubs{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));border-top:1px solid var(--line);border-left:1px solid var(--line)}
+ .hub{padding:16px 18px;border-right:1px solid var(--line);border-bottom:1px solid var(--line);cursor:default;transition:background .15s}
+ .hub:hover{background:var(--soft)}
+ .hub .rank{font-size:10.5px;letter-spacing:.2em;color:var(--pink-ink)}
+ .hub .code{display:block;font:300 26px/1.2 ui-monospace,"SF Mono",Menlo,monospace;margin-top:4px}
+ .hub .city{color:var(--ink);font-size:13.5px}
+ .hub .n{color:var(--muted);font-size:12.5px;margin-top:6px}
+ #hopmap{height:440px;border:1px solid var(--line);background:var(--soft);margin-top:-1px}
+ #hopmap .leaflet-control-attribution{font-size:10px;background:rgba(255,255,255,.8)}
+ .mk{position:relative}
+ .mk i{position:absolute;left:-6px;top:-6px;width:12px;height:12px;border-radius:50%;background:#141414;border:2px solid #fff;box-shadow:0 0 0 1px #141414}
+ .mk.via i{left:-5px;top:-5px;width:10px;height:10px;background:var(--pink-ink);box-shadow:0 0 0 1px var(--pink-ink)}
+ .mk span{position:absolute;left:10px;top:-11px;font:600 11px ui-monospace,Menlo,monospace;letter-spacing:.06em;background:#fff;padding:2px 7px;border:1px solid #e3e3e3;white-space:nowrap;color:#141414}
+ .note{margin-top:14px;color:var(--muted);font-size:13px}
 </style></head><body>
 
 <header class="hero"><div class="inner">
  <div class="eyebrow"><i></i>OpenFlights Air Travel Database</div>
- <h1 class="serif">SkyIndex</h1>
+ <h1 class="serif">Routely</h1>
  <p>Search airlines, airports and routes around the world. Built in C++ by Selene Cortes.</p>
  <div class="stats">
   <div class="stat"><b id="s-al">—</b><span>Airlines</span></div>
@@ -577,6 +697,7 @@ static const char* INDEX_HTML = R"HTML(<!DOCTYPE html>
 <nav><div class="tabs">
  <button data-t="lookup" class="on"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>Lookup</button>
  <button data-t="reports"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>Route Reports</button>
+ <button data-t="onehop"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="5" cy="18" r="2"/><circle cx="19" cy="6" r="2"/><path d="M7 17c6-1 4-9 10-10"/></svg>One-Stop Trips</button>
  <button data-t="airlines"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16v-2l-8-5V3.5a1.5 1.5 0 0 0-3 0V9l-8 5v2l8-2.5V19l-2 1.5V22l3.5-1 3.5 1v-1.5L13 19v-5.5z"/></svg>All Airlines</button>
  <button data-t="airports"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 21s-7-6.2-7-11.5a7 7 0 0 1 14 0C19 14.8 12 21 12 21z"/><circle cx="12" cy="9.5" r="2.5"/></svg>All Airports</button>
  <button data-t="about"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg>Get ID</button>
@@ -607,6 +728,19 @@ static const char* INDEX_HTML = R"HTML(<!DOCTYPE html>
    <div id="r2out"></div></div>
  </section>
 
+ <section class="tab" id="onehop">
+  <div class="card"><h2>One-stop trips</h2><p class="sub">Choose where you're leaving from and where you're going. Routely finds every way to get there with exactly one connection, shortest trip first.</p>
+   <div class="hop-form">
+    <div class="field"><label for="hf">From</label><input id="hf" placeholder="SJC" maxlength="4"></div>
+    <span class="hop-arrow">→</span>
+    <div class="field"><label for="ht">To</label><input id="ht" placeholder="LHR" maxlength="4"></div>
+    <button class="alt swap" onclick="swapHop()" title="Swap airports">⇄</button>
+    <button class="go" onclick="oneHop()">Find trips</button>
+   </div>
+   <div class="chips">Try <button class="chip hopchip" data-from="SJC" data-to="LHR">SJC → LHR</button><button class="chip hopchip" data-from="SFO" data-to="CDG">SFO → CDG</button><button class="chip hopchip" data-from="LAX" data-to="NRT">LAX → NRT</button><button class="chip hopchip" data-from="SEA" data-to="FCO">SEA → FCO</button><button class="chip hopchip" data-from="JFK" data-to="SYD">JFK → SYD</button></div>
+   <div id="hopout"></div></div>
+ </section>
+
  <section class="tab" id="airlines"><div class="card"><h2>All airlines</h2><p class="sub">Ordered by IATA code. Type in the filter box to search any column.</p><div id="allal"><span class="spin"></span><span class="muted">Loading…</span></div></div></section>
  <section class="tab" id="airports"><div class="card"><h2>All airports</h2><p class="sub">Ordered by IATA code. Type in the filter box to search any column.</p><div id="allap"><span class="spin"></span><span class="muted">Loading…</span></div></div></section>
 
@@ -614,7 +748,8 @@ static const char* INDEX_HTML = R"HTML(<!DOCTYPE html>
   <div class="card"><h2>About this project</h2><p class="sub" style="margin:0">A CIS 22C (Data Structures &amp; Algorithms) extra-credit project at De Anza College. The whole site, from the HTTP server to this page, is one Vibe-coded C++17 program that loads the OpenFlights airlines, airports and routes files into memory and answers every query from hash-map indexes and adjacency lists. Data: <a href="https://openflights.org/data.php" target="_blank" rel="noopener">openflights.org</a>.</p></div>
  </section>
 </main>
-<footer><span>SkyIndex — Selene Cortes</span><span>CIS 22C · De Anza College · Data: OpenFlights</span></footer>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+<footer><span>Routely — Selene Cortes</span><span>CIS 22C · De Anza College · Data: OpenFlights</span></footer>
 
 <script>
 const AL_COLS=[['iata','IATA'],['icao','ICAO'],['name','Name'],['alias','Alias'],['callsign','Callsign'],['country','Country'],['active','Active']];
@@ -653,7 +788,7 @@ function table(rows,cols,name){
   const cell=(r,k)=>{
     if(k==='routes')return `<td><div class="bar"><b>${r.routes}</b><i style="width:${Math.max(4,100*r.routes/max)}px"></i></div></td>`;
     if(k==='iata')return `<td class="code">${esc(r[k])}</td>`;
-    if(typeof r[k]==='number')return `<td class="num">${esc(r[k])}</td>`;
+    if(typeof r[k]==='number')return `<td class="num">${Number.isInteger(r[k])?fmt(r[k]):esc(r[k])}</td>`;
     return `<td>${esc(r[k])}</td>`;};
   return `<div class="tbar fade"><input class="filter" placeholder="Filter rows…" oninput="filt('${id}',this.value)">
     <button class="alt" onclick="csv('${id}')">Download CSV</button><span class="muted count" id="${id}c">${fmt(rows.length)} rows</span></div>
@@ -687,6 +822,66 @@ async function repAirport(){const c=val('r2');if(!c)return;out('r2out',loading);
    out('r2out',`<div class="summary fade"><span class="code">${esc(j.airport.iata)}</span><div><div class="t">${esc(j.airport.name)}</div><div class="m">${esc(j.airport.city)}, ${esc(j.airport.country)} · ${fmt(j.rows.length)} airlines</div></div></div>`+
     table(j.rows,[['routes','# Routes']].concat(AL_COLS),'airport_'+c+'_airlines'));}catch(e){fail('r2out',e);}}
 
+// ---------- one-stop trips ----------
+function swapHop(){const a=document.getElementById('hf'),b=document.getElementById('ht');[a.value,b.value]=[b.value,a.value];}
+function adjLon(lon,ref){while(lon-ref>180)lon-=360;while(lon-ref<-180)lon+=360;return lon;}
+function arc(p,q){const r=Math.PI/180,la1=p[0]*r,lo1=p[1]*r,la2=q[0]*r,lo2=q[1]*r;
+  const d=2*Math.asin(Math.sqrt(Math.sin((la2-la1)/2)**2+Math.cos(la1)*Math.cos(la2)*Math.sin((lo2-lo1)/2)**2));
+  if(!d)return[p.slice(),q.slice()];const pts=[];
+  for(let i=0;i<=48;i++){const f=i/48,A=Math.sin((1-f)*d)/Math.sin(d),B=Math.sin(f*d)/Math.sin(d);
+    const x=A*Math.cos(la1)*Math.cos(lo1)+B*Math.cos(la2)*Math.cos(lo2),y=A*Math.cos(la1)*Math.sin(lo1)+B*Math.cos(la2)*Math.sin(lo2),z=A*Math.sin(la1)+B*Math.sin(la2);
+    pts.push([Math.atan2(z,Math.hypot(x,y))/r,Math.atan2(y,x)/r]);}
+  for(let i=1;i<pts.length;i++)pts[i][1]=adjLon(pts[i][1],pts[i-1][1]);return pts;}
+function shift(pts,lon){const off=Math.round((lon-pts[0][1])/360)*360;return pts.map(p=>[p[0],p[1]+off]);}
+let HOPMAP=null,HOPLINES={};
+function pin(lat,lon,label,cls){return L.marker([lat,lon],{icon:L.divIcon({className:'',html:`<div class="mk ${cls||''}"><i></i><span>${esc(label)}</span></div>`,iconSize:[0,0]}),keyboard:false});}
+function drawHopMap(j){
+  const el=document.getElementById('hopmap');if(!el)return;
+  if(!window.L){el.innerHTML='<p class="muted" style="padding:20px">The map could not load. Check your internet connection.</p>';return;}
+  if(HOPMAP){HOPMAP.remove();HOPMAP=null;}HOPLINES={};
+  const m=L.map(el,{scrollWheelZoom:false,zoomControl:true,attributionControl:true});HOPMAP=m;
+  L.tileLayer('https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png',{subdomains:'abcd',maxZoom:18,
+    attribution:'&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>'}).addTo(m);
+  const S=[j.src.latitude,j.src.longitude],D0=[j.dst.latitude,j.dst.longitude];
+  const all=[S];let D=[D0[0],adjLon(D0[1],S[1])];
+  if(j.directExists){const p=shift(arc(S,D0),S[1]);L.polyline(p,{color:'#141414',weight:1,dashArray:'3 5',opacity:.55}).addTo(m);}
+  j.hubs.slice().reverse().forEach((h,ri)=>{const i=j.hubs.length-1-ri;
+    const X=[h.latitude,h.longitude];const l1=shift(arc(S,X),S[1]);const l2=shift(arc(X,D0),l1[l1.length-1][1]);
+    const line=L.polyline(l1.concat(l2),{color:i===0?'#c2577d':'#9a9a9a',weight:i===0?2.5:1.4,opacity:i===0?1:.8}).addTo(m);
+    HOPLINES[h.iata]={line,base:{color:i===0?'#c2577d':'#9a9a9a',weight:i===0?2.5:1.4}};
+    const xp=l1[l1.length-1];pin(xp[0],xp[1],h.iata+' · '+h.routes,'via').addTo(m);all.push(xp);
+    D=l2[l2.length-1];});
+  pin(S[0],S[1],j.src.iata).addTo(m);pin(D[0],D[1],j.dst.iata).addTo(m);all.push(D);
+  m.fitBounds(L.latLngBounds(all),{padding:[50,50],maxZoom:6});
+}
+function hubHover(code,on){const h=HOPLINES[code];if(!h)return;
+  h.line.setStyle(on?{color:'#c2577d',weight:3.5,opacity:1}:{...h.base,opacity:h.base.color==='#c2577d'?1:.8});if(on)h.line.bringToFront();}
+const HOP_COLS=[['miles','Total mi'],['path','Trip'],['viaCity','Connect in'],['air1','First flight'],['miles1','Leg 1 mi'],['air2','Second flight'],['miles2','Leg 2 mi']];
+async function oneHop(){
+  const f=val('hf'),t=val('ht');if(!f||!t){out('hopout','<div class="err fade">Enter both airport codes, for example SJC and LHR.</div>');return;}
+  out('hopout',loading);
+  try{const j=await api('/api/onehop?from='+encodeURIComponent(f)+'&to='+encodeURIComponent(t));
+    const s=j.src,d=j.dst;
+    let h=`<div class="summary fade"><span class="code">${esc(s.iata)} → ${esc(d.iata)}</span><div><div class="t">${esc(s.city)} to ${esc(d.city)}</div><div class="m">${esc(s.name)} → ${esc(d.name)}</div></div></div>`;
+    h+=`<div class="answer fade">
+      <div class="pinkn"><b>${fmt(j.totalPairs)}</b><span>One-stop trips</span></div>
+      <div><b>${fmt(j.viaCount)}</b><span>Places to connect</span></div>
+      <div><b>${j.pairs.length?fmt(j.pairs[0].miles)+' mi':'—'}</b><span>Shortest trip${j.pairs.length?' · via '+esc(j.pairs[0].via):''}</span></div>
+      <div><b>${j.directExists?fmt(j.directMiles)+' mi':'None'}</b><span>Nonstop option</span></div></div>`;
+    if(!j.totalPairs){h+=`<p class="note">No one-stop trips between ${esc(s.iata)} and ${esc(d.iata)} in the OpenFlights data.${j.directExists?' There is a nonstop flight, though.':''}</p>`;out('hopout',h);return;}
+    h+=`<div class="h3">Top ${j.hubs.length} connecting cities · by number of flight combinations</div><div class="hubs fade">`+
+      j.hubs.map((x,i)=>`<div class="hub" onmouseenter="hubHover('${esc(x.iata)}',true)" onmouseleave="hubHover('${esc(x.iata)}',false)">
+        <span class="rank">No. ${i+1}</span><span class="code">${esc(x.iata)}</span><div class="city">${esc(x.city)}, ${esc(x.country)}</div>
+        <div class="n">${fmt(x.routes)} combinations · ${fmt(x.miles)} mi</div></div>`).join('')+`</div><div id="hopmap"></div>`;
+    const rows=j.pairs.map(p=>({miles:p.miles,path:`${s.iata} → ${p.via} → ${d.iata}`,viaCity:`${p.viaCity}, ${p.viaCountry}`,
+      air1:p.airline1+(p.airline1Name?' · '+p.airline1Name:''),miles1:p.miles1,air2:p.airline2+(p.airline2Name?' · '+p.airline2Name:''),miles2:p.miles2}));
+    h+=`<div class="h3">Every one-stop trip · shortest first</div>`+table(rows,HOP_COLS,`onestop_${s.iata}_${d.iata}`);
+    if(j.totalPairs>j.pairs.length)h+=`<p class="note">Showing the ${fmt(j.pairs.length)} shortest of ${fmt(j.totalPairs)} trips.</p>`;
+    out('hopout',h);drawHopMap(j);
+  }catch(e){fail('hopout',e);}
+}
+document.querySelectorAll('.hopchip').forEach(c=>c.onclick=()=>{document.getElementById('hf').value=c.dataset.from;document.getElementById('ht').value=c.dataset.to;oneHop();});
+
 const loaded={};
 async function show(t){
   document.querySelectorAll('.tabs button[data-t]').forEach(b=>b.classList.toggle('on',b.dataset.t===t));
@@ -701,10 +896,10 @@ async function show(t){
         <div class="idpill">De Anza Student ID · ${esc(j.studentId)}</div><div class="muted" style="margin-top:8px">CIS 22C · Data Structures &amp; Algorithms</div></div>`);}
   }catch(e){loaded[t]=0;fail(t==='airlines'?'allal':t==='airports'?'allap':'idout',e);}
 }
-const ACT={alc:lookupAirline,apc:lookupAirport,r1:repAirline,r2:repAirport};
+const ACT={alc:lookupAirline,apc:lookupAirport,r1:repAirline,r2:repAirport,hf:oneHop,ht:oneHop};
 document.querySelectorAll('.tabs button[data-t]').forEach(b=>b.onclick=()=>show(b.dataset.t));
 Object.entries(ACT).forEach(([i,f])=>document.getElementById(i).addEventListener('keydown',e=>{if(e.key==='Enter')f();}));
-document.querySelectorAll('.chip').forEach(c=>c.onclick=()=>{const i=c.dataset.for;document.getElementById(i).value=c.textContent;ACT[i]();});
+document.querySelectorAll('.chip[data-for]').forEach(c=>c.onclick=()=>{const i=c.dataset.for;document.getElementById(i).value=c.textContent;ACT[i]();});
 function countUp(id,n){const el=document.getElementById(id),t0=performance.now();
   (function step(t){const p=Math.min(1,(t-t0)/900),e=1-Math.pow(1-p,3);el.textContent=fmt(Math.round(n*e));if(p<1)requestAnimationFrame(step);})(t0);}
 api('/api/stats').then(s=>{countUp('s-al',s.airlines);countUp('s-ap',s.airports);countUp('s-rt',s.routes);}).catch(()=>{});
@@ -800,6 +995,10 @@ static void handleClient(int fd) {
         respond(fd, status, JSON, b);
     } else if (path == "/api/airlines") {
         respond(fd, 200, JSON, apiAllAirlines());
+    } else if (path == "/api/onehop") {
+        std::string f = params.count("from") ? params["from"] : "", t = params.count("to") ? params["to"] : "";
+        std::string b = (f.empty() || t.empty()) ? (status = 400, err("Missing ?from= and ?to=")) : apiOneHop(f, t, status);
+        respond(fd, status, JSON, b);
     } else if (path == "/api/airports") {
         respond(fd, 200, JSON, apiAllAirports());
     } else if (path == "/api/id") {
