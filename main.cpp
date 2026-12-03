@@ -675,12 +675,24 @@ static const char* INDEX_HTML = R"HTML(<!DOCTYPE html>
  .hub .city{color:var(--ink);font-size:13.5px}
  .hub .n{color:var(--muted);font-size:12.5px;margin-top:6px}
  #hopmap{height:440px;border:1px solid var(--line);background:var(--soft);margin-top:-1px}
- #hopmap .leaflet-control-attribution{font-size:10px;background:rgba(255,255,255,.8)}
+ #hopmap .leaflet-control-attribution{font-size:10px;background:rgba(255,255,255,.85)}
  .mk{position:relative}
  .mk i{position:absolute;left:-6px;top:-6px;width:12px;height:12px;border-radius:50%;background:#141414;border:2px solid #fff;box-shadow:0 0 0 1px #141414}
  .mk.via i{left:-5px;top:-5px;width:10px;height:10px;background:var(--pink-ink);box-shadow:0 0 0 1px var(--pink-ink)}
  .mk span{position:absolute;left:10px;top:-11px;font:600 11px ui-monospace,Menlo,monospace;letter-spacing:.06em;background:#fff;padding:2px 7px;border:1px solid #e3e3e3;white-space:nowrap;color:#141414}
  .note{margin-top:14px;color:var(--muted);font-size:13px}
+ .h3.row{display:flex;justify-content:space-between;align-items:center}
+ .linkbtn{border:0;background:none;font:inherit;font-size:10.5px;letter-spacing:.2em;text-transform:uppercase;color:var(--ink);cursor:pointer;border-bottom:1px solid var(--pink-ink);padding:0 0 2px}
+ .hub{cursor:pointer}
+ .hub.hl{background:var(--soft)}
+ .hub.on{background:var(--soft);box-shadow:inset 0 -2px 0 var(--pink-ink)}
+ #hopmap{background:#fff}
+ .leaflet-container{font-family:inherit}
+ .leaflet-tooltip.ctip{background:#141414;color:#fff;border:0;border-radius:0;box-shadow:none;font-size:12px;line-height:1.45;padding:6px 10px}
+ .leaflet-tooltip.ctip b{font-weight:600}
+ .leaflet-tooltip.ctip:before{display:none}
+ .leaflet-bar a{border-radius:0!important;color:#141414}
+ .leaflet-bar{border-radius:0!important;border:1px solid #e3e3e3!important;box-shadow:none!important}
 </style></head><body>
 
 <header class="hero"><div class="inner">
@@ -749,6 +761,7 @@ static const char* INDEX_HTML = R"HTML(<!DOCTYPE html>
  </section>
 </main>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+<script src="https://cdn.jsdelivr.net/npm/topojson-client@3/dist/topojson-client.min.js"></script>
 <footer><span>Routely — Selene Cortes</span><span>CIS 22C · De Anza College · Data: OpenFlights</span></footer>
 
 <script>
@@ -833,29 +846,64 @@ function arc(p,q){const r=Math.PI/180,la1=p[0]*r,lo1=p[1]*r,la2=q[0]*r,lo2=q[1]*
     pts.push([Math.atan2(z,Math.hypot(x,y))/r,Math.atan2(y,x)/r]);}
   for(let i=1;i<pts.length;i++)pts[i][1]=adjLon(pts[i][1],pts[i-1][1]);return pts;}
 function shift(pts,lon){const off=Math.round((lon-pts[0][1])/360)*360;return pts.map(p=>[p[0],p[1]+off]);}
-let HOPMAP=null,HOPLINES={};
-function pin(lat,lon,label,cls){return L.marker([lat,lon],{icon:L.divIcon({className:'',html:`<div class="mk ${cls||''}"><i></i><span>${esc(label)}</span></div>`,iconSize:[0,0]}),keyboard:false});}
-function drawHopMap(j){
-  const el=document.getElementById('hopmap');if(!el)return;
+let HOPMAP=null,HOPLINES={},HOPJ=null,WORLD=null;
+function pin(lat,lon,label,cls,tip){const m=L.marker([lat,lon],{icon:L.divIcon({className:'',html:`<div class="mk ${cls||''}"><i></i><span>${esc(label)}</span></div>`,iconSize:[0,0]}),keyboard:false});
+  if(tip)m.bindTooltip(tip,{className:'ctip',direction:'top',offset:[0,-10]});return m;}
+async function worldLayer(){
+  if(WORLD)return WORLD;
+  const r=await fetch('https://cdn.jsdelivr.net/npm/world-atlas@2/countries-110m.json');const topo=await r.json();
+  WORLD=topojson.feature(topo,topo.objects.countries);return WORLD;}
+async function drawHopMap(j){
+  HOPJ=j;const el=document.getElementById('hopmap');if(!el)return;
   if(!window.L){el.innerHTML='<p class="muted" style="padding:20px">The map could not load. Check your internet connection.</p>';return;}
   if(HOPMAP){HOPMAP.remove();HOPMAP=null;}HOPLINES={};
-  const m=L.map(el,{scrollWheelZoom:false,zoomControl:true,attributionControl:true});HOPMAP=m;
-  L.tileLayer('https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png',{subdomains:'abcd',maxZoom:18,
-    attribution:'&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>'}).addTo(m);
+  const m=L.map(el,{scrollWheelZoom:false,minZoom:1,maxZoom:9,zoomSnap:.25,worldCopyJump:false,attributionControl:true});HOPMAP=m;
+  const ac=m.attributionControl;if(ac&&ac.setPrefix)ac.setPrefix(false);
+  m.on('click',()=>m.scrollWheelZoom.enable());m.on('mouseout',()=>m.scrollWheelZoom.disable());
+  // ---- world: country shapes drawn by us (no map key needed) ----
+  try{const w=await worldLayer();
+    [-360,0,360].forEach(off=>{const g=L.geoJSON(w,{coordsToLatLng:c=>L.latLng(c[1],c[0]+off),
+      style:{fillColor:'#eeeeee',fillOpacity:1,color:'#ffffff',weight:.8},
+      onEachFeature:(f,l)=>{l.bindTooltip(esc(f.properties.name||''),{sticky:true,className:'ctip'});
+        l.on({mouseover:e=>e.target.setStyle({fillColor:'#e0e0e0'}),mouseout:e=>e.target.setStyle({fillColor:'#eeeeee'})});}}).addTo(m);});
+    if(ac&&ac.addAttribution)ac.addAttribution('Map: <a href="https://www.naturalearthdata.com/">Natural Earth</a>');
+  }catch(e){L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:9,attribution:'&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'}).addTo(m);}
+  // ---- routes ----
   const S=[j.src.latitude,j.src.longitude],D0=[j.dst.latitude,j.dst.longitude];
   const all=[S];let D=[D0[0],adjLon(D0[1],S[1])];
-  if(j.directExists){const p=shift(arc(S,D0),S[1]);L.polyline(p,{color:'#141414',weight:1,dashArray:'3 5',opacity:.55}).addTo(m);}
-  j.hubs.slice().reverse().forEach((h,ri)=>{const i=j.hubs.length-1-ri;
+  if(j.directExists){const p=shift(arc(S,D0),S[1]);
+    L.polyline(p,{color:'#141414',weight:1,dashArray:'3 5',opacity:.55}).bindTooltip(`Nonstop · ${fmt(j.directMiles)} mi`,{sticky:true,className:'ctip'}).addTo(m);}
+  j.hubs.slice().reverse().forEach((h,ri)=>{const i=j.hubs.length-1-ri,top=i===0;
     const X=[h.latitude,h.longitude];const l1=shift(arc(S,X),S[1]);const l2=shift(arc(X,D0),l1[l1.length-1][1]);
-    const line=L.polyline(l1.concat(l2),{color:i===0?'#c2577d':'#9a9a9a',weight:i===0?2.5:1.4,opacity:i===0?1:.8}).addTo(m);
-    HOPLINES[h.iata]={line,base:{color:i===0?'#c2577d':'#9a9a9a',weight:i===0?2.5:1.4}};
-    const xp=l1[l1.length-1];pin(xp[0],xp[1],h.iata+' · '+h.routes,'via').addTo(m);all.push(xp);
-    D=l2[l2.length-1];});
-  pin(S[0],S[1],j.src.iata).addTo(m);pin(D[0],D[1],j.dst.iata).addTo(m);all.push(D);
-  m.fitBounds(L.latLngBounds(all),{padding:[50,50],maxZoom:6});
+    const base={color:top?'#c2577d':'#9a9a9a',weight:top?2.5:1.4,opacity:top?1:.85};
+    const tip=`<b>${esc(j.src.iata)} → ${esc(h.iata)} → ${esc(j.dst.iata)}</b><br>${fmt(h.miles)} mi · ${fmt(h.routes)} flight combinations`;
+    const line=L.polyline(l1.concat(l2),base).bindTooltip(tip,{sticky:true,className:'ctip'}).addTo(m);
+    line.on({mouseover:()=>hubHover(h.iata,true),mouseout:()=>hubHover(h.iata,false),click:()=>focusHub(h.iata)});
+    const xp=l1[l1.length-1];
+    const mk=pin(xp[0],xp[1],h.iata+' · '+h.routes,'via',`<b>${esc(h.city)}</b><br>${esc(h.name)}`).addTo(m);
+    mk.on({click:()=>focusHub(h.iata),mouseover:()=>hubHover(h.iata,true),mouseout:()=>hubHover(h.iata,false)});
+    HOPLINES[h.iata]={line,base};all.push(xp);D=l2[l2.length-1];});
+  pin(S[0],S[1],j.src.iata,'',`<b>From: ${esc(j.src.city)}</b><br>${esc(j.src.name)}`).addTo(m);
+  pin(D[0],D[1],j.dst.iata,'',`<b>To: ${esc(j.dst.city)}</b><br>${esc(j.dst.name)}`).addTo(m);all.push(D);
+  HOPMAP._home=L.latLngBounds(all);m.fitBounds(HOPMAP._home,{padding:[50,50],maxZoom:6});
 }
+let FOCUS=null;
 function hubHover(code,on){const h=HOPLINES[code];if(!h)return;
-  h.line.setStyle(on?{color:'#c2577d',weight:3.5,opacity:1}:{...h.base,opacity:h.base.color==='#c2577d'?1:.8});if(on)h.line.bringToFront();}
+  document.querySelectorAll('.hub').forEach(c=>c.classList.toggle('hl',on&&c.dataset.code===code));
+  if(FOCUS&&FOCUS!==code&&!on)return;
+  h.line.setStyle(on||FOCUS===code?{color:'#c2577d',weight:3.5,opacity:1}:h.base);if(on)h.line.bringToFront();}
+function focusHub(code){
+  const prev=FOCUS;FOCUS=(FOCUS===code)?null:code;
+  if(prev&&HOPLINES[prev])HOPLINES[prev].line.setStyle(HOPLINES[prev].base);
+  document.querySelectorAll('.hub').forEach(c=>c.classList.toggle('on',c.dataset.code===FOCUS));
+  const f=document.querySelector('#hopout .filter');
+  if(f){f.value=FOCUS||'';f.dispatchEvent(new Event('input'));}
+  const rb=document.getElementById('hopreset');if(rb)rb.style.visibility=FOCUS?'visible':'hidden';
+  if(!HOPMAP)return;
+  if(FOCUS&&HOPLINES[FOCUS]){const h=HOPLINES[FOCUS];h.line.setStyle({color:'#c2577d',weight:3.5,opacity:1});h.line.bringToFront();
+    HOPMAP.flyToBounds(h.line.getBounds(),{padding:[60,60],maxZoom:6,duration:.8});}
+  else HOPMAP.flyToBounds(HOPMAP._home,{padding:[50,50],maxZoom:6,duration:.8});
+}
 const HOP_COLS=[['miles','Total mi'],['path','Trip'],['viaCity','Connect in'],['air1','First flight'],['miles1','Leg 1 mi'],['air2','Second flight'],['miles2','Leg 2 mi']];
 async function oneHop(){
   const f=val('hf'),t=val('ht');if(!f||!t){out('hopout','<div class="err fade">Enter both airport codes, for example SJC and LHR.</div>');return;}
@@ -869,10 +917,10 @@ async function oneHop(){
       <div><b>${j.pairs.length?fmt(j.pairs[0].miles)+' mi':'—'}</b><span>Shortest trip${j.pairs.length?' · via '+esc(j.pairs[0].via):''}</span></div>
       <div><b>${j.directExists?fmt(j.directMiles)+' mi':'None'}</b><span>Nonstop option</span></div></div>`;
     if(!j.totalPairs){h+=`<p class="note">No one-stop trips between ${esc(s.iata)} and ${esc(d.iata)} in the OpenFlights data.${j.directExists?' There is a nonstop flight, though.':''}</p>`;out('hopout',h);return;}
-    h+=`<div class="h3">Top ${j.hubs.length} connecting cities · by number of flight combinations</div><div class="hubs fade">`+
-      j.hubs.map((x,i)=>`<div class="hub" onmouseenter="hubHover('${esc(x.iata)}',true)" onmouseleave="hubHover('${esc(x.iata)}',false)">
+    FOCUS=null;h+=`<div class="h3 row"><span>Top ${j.hubs.length} connecting cities · click one to see its trips</span><button id="hopreset" class="linkbtn" style="visibility:hidden" onclick="focusHub(FOCUS)">Show all</button></div><div class="hubs fade">`+
+      j.hubs.map((x,i)=>`<div class="hub" data-code="${esc(x.iata)}" title="Show trips via ${esc(x.iata)}" onclick="focusHub('${esc(x.iata)}')" onmouseenter="hubHover('${esc(x.iata)}',true)" onmouseleave="hubHover('${esc(x.iata)}',false)">
         <span class="rank">No. ${i+1}</span><span class="code">${esc(x.iata)}</span><div class="city">${esc(x.city)}, ${esc(x.country)}</div>
-        <div class="n">${fmt(x.routes)} combinations · ${fmt(x.miles)} mi</div></div>`).join('')+`</div><div id="hopmap"></div>`;
+        <div class="n">${fmt(x.routes)} combinations · ${fmt(x.miles)} mi</div></div>`).join('')+`</div><div id="hopmap"></div><p class="note">Drag to move · scroll or +/− to zoom · hover a country, route or city for details</p>`;
     const rows=j.pairs.map(p=>({miles:p.miles,path:`${s.iata} → ${p.via} → ${d.iata}`,viaCity:`${p.viaCity}, ${p.viaCountry}`,
       air1:p.airline1+(p.airline1Name?' · '+p.airline1Name:''),miles1:p.miles1,air2:p.airline2+(p.airline2Name?' · '+p.airline2Name:''),miles2:p.miles2}));
     h+=`<div class="h3">Every one-stop trip · shortest first</div>`+table(rows,HOP_COLS,`onestop_${s.iata}_${d.iata}`);
