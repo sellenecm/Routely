@@ -424,7 +424,7 @@ static void airlineOf(const Route& r, std::string& code, std::string& name) {
     } else { code = r.airlineCode; name = ""; }
 }
 
-static std::string apiOneHop(const std::string& from, const std::string& to, int& status) {
+static std::string apiOneHop(const std::string& from, const std::string& to, int& status, size_t LIMIT = 1500) {
     int s = findAirport(from), d = findAirport(to);
     if (s < 0) { status = 404; return err("No airport with IATA code '" + upper(from) + "'"); }
     if (d < 0) { status = 404; return err("No airport with IATA code '" + upper(to) + "'"); }
@@ -437,13 +437,19 @@ static std::string apiOneHop(const std::string& from, const std::string& to, int
         if (r.dst == d && r.src >= 0 && r.src != s && r.stops == 0) intoD[r.src].push_back(ri);
     }
     bool direct = false;
+    std::vector<std::string> directAirlines;
     struct Pair { int r1, r2, x; double m1, m2; };
     std::vector<Pair> pairs;
     std::unordered_map<int, int> hubCount;
     for (int ri : DB.routesOfAirport[s]) {
         const Route& r = DB.routes[ri];
         if (r.src != s || r.stops != 0 || r.dst < 0) continue;
-        if (r.dst == d) { direct = true; continue; }
+        if (r.dst == d) {
+            direct = true;
+            std::string c, n; airlineOf(r, c, n);
+            if (std::find(directAirlines.begin(), directAirlines.end(), c) == directAirlines.end()) directAirlines.push_back(c);
+            continue;
+        }
         auto it = intoD.find(r.dst);
         if (it == intoD.end()) continue;
         double m1 = milesBetween(DB.airports[s], DB.airports[r.dst]);
@@ -465,11 +471,11 @@ static std::string apiOneHop(const std::string& from, const std::string& to, int
     });
     if (hubs.size() > 5) hubs.resize(5);
 
-    const size_t LIMIT = 1500;
     std::string out = "{\"src\":" + airportJson(DB.airports[s]) + ",\"dst\":" + airportJson(DB.airports[d]) +
         ",\"directExists\":" + (direct ? "true" : "false") +
         ",\"directMiles\":" + std::to_string((long)std::lround(milesBetween(DB.airports[s], DB.airports[d]))) +
         ",\"viaCount\":" + std::to_string(hubCount.size()) +
+        ",\"directAirlines\":[" + [&]{ std::string a; for (size_t k = 0; k < directAirlines.size(); ++k) a += (k ? "," : "") + q(directAirlines[k]); return a; }() + "]" +
         ",\"totalPairs\":" + std::to_string(pairs.size()) + ",\"pairs\":[";
     for (size_t i = 0; i < pairs.size() && i < LIMIT; ++i) {
         const Pair& p = pairs[i];
@@ -480,6 +486,7 @@ static std::string apiOneHop(const std::string& from, const std::string& to, int
         if (i) out += ",";
         out += "{\"via\":" + q(x.iata) + ",\"viaName\":" + q(x.name) + ",\"viaCity\":" + q(x.city) +
                ",\"viaCountry\":" + q(x.country) +
+               ",\"viaLat\":" + fmtDouble(x.latitude) + ",\"viaLon\":" + fmtDouble(x.longitude) +
                ",\"airline1\":" + q(c1) + ",\"airline1Name\":" + q(n1) +
                ",\"airline2\":" + q(c2) + ",\"airline2Name\":" + q(n2) +
                ",\"miles1\":" + std::to_string((long)std::lround(p.m1)) +
@@ -681,6 +688,36 @@ static const char* INDEX_HTML = R"HTML(<!DOCTYPE html>
  .mk.via i{left:-5px;top:-5px;width:10px;height:10px;background:var(--pink-ink);box-shadow:0 0 0 1px var(--pink-ink)}
  .mk span{position:absolute;left:10px;top:-11px;font:600 11px ui-monospace,Menlo,monospace;letter-spacing:.06em;background:#fff;padding:2px 7px;border:1px solid #e3e3e3;white-space:nowrap;color:#141414}
  .note{margin-top:14px;color:var(--muted);font-size:13px}
+ .seg{display:inline-flex;margin:2px 0 28px;border:1px solid var(--ink)}
+ .seg button{border:0;background:#fff;color:var(--ink);font:inherit;font-size:11px;letter-spacing:.16em;text-transform:uppercase;padding:10px 18px;cursor:pointer}
+ .seg button+button{border-left:1px solid var(--ink)}
+ .seg button.on{background:var(--ink);color:#fff}
+ .mode{display:none}.mode.on{display:block}
+ .rt-cols{display:grid;grid-template-columns:1fr 1fr;gap:44px}
+ .opts{border-top:1px solid var(--ink)}
+ .opt{display:grid;grid-template-columns:24px 1fr auto;gap:12px;align-items:baseline;padding:12px 6px;border-bottom:1px solid var(--line);cursor:pointer;font-size:13.5px}
+ .opt:hover{background:var(--soft)}
+ .opt.on{background:var(--soft);box-shadow:inset 2px 0 0 var(--pink-ink)}
+ .opt .k{font:11px ui-monospace,Menlo,monospace;color:var(--muted)}
+ .opt .m{font-variant-numeric:tabular-nums;white-space:nowrap}
+ .opt .best{color:var(--pink-ink);font-size:10px;letter-spacing:.16em;text-transform:uppercase;margin-left:10px}
+ .mc-stops{display:flex;flex-wrap:wrap;gap:14px;align-items:flex-end}
+ .mc-row{display:flex;align-items:flex-end;gap:2px}
+ .mc-row .field input{width:110px}
+ .x{border:0;background:none;color:var(--muted);font-size:18px;cursor:pointer;padding:0 4px 8px}
+ .x:hover{color:var(--ink)}
+ .mc-actions{display:flex;gap:12px;margin-top:22px;align-items:center}
+ .legs{border-top:1px solid var(--ink);margin-top:28px}
+ .leg{display:grid;grid-template-columns:64px 230px 1fr 90px;gap:20px;align-items:center;padding:16px 0;border-bottom:1px solid var(--line)}
+ .leg .n{font-size:10.5px;letter-spacing:.2em;text-transform:uppercase;color:var(--pink-ink)}
+ .leg .codes{font:300 21px ui-monospace,"SF Mono",Menlo,monospace}
+ .leg .cities{color:var(--muted);font-size:12.5px}
+ .leg select{font:inherit;font-size:13.5px;color:var(--ink);border:0;border-bottom:1px solid var(--line);background:transparent;padding:6px 2px;width:100%;cursor:pointer}
+ .leg select:focus{outline:none;border-bottom-color:var(--pink-ink)}
+ .leg .mi{font-variant-numeric:tabular-nums;font-size:17px;font-weight:300;text-align:right}
+ .leg.none .pick{color:var(--bad);font-size:13.5px}
+ .rmap{height:420px;border:1px solid var(--line);background:#fff;margin-top:30px}
+ @media (max-width:760px){.rt-cols{grid-template-columns:1fr;gap:24px}.leg{grid-template-columns:1fr;gap:6px}.leg .mi{text-align:left}}
  .h3.row{display:flex;justify-content:space-between;align-items:center}
  .linkbtn{border:0;background:none;font:inherit;font-size:10.5px;letter-spacing:.2em;text-transform:uppercase;color:var(--ink);cursor:pointer;border-bottom:1px solid var(--pink-ink);padding:0 0 2px}
  .hub{cursor:pointer}
@@ -709,7 +746,7 @@ static const char* INDEX_HTML = R"HTML(<!DOCTYPE html>
 <nav><div class="tabs">
  <button data-t="lookup" class="on"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>Lookup</button>
  <button data-t="reports"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>Route Reports</button>
- <button data-t="onehop"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="5" cy="18" r="2"/><circle cx="19" cy="6" r="2"/><path d="M7 17c6-1 4-9 10-10"/></svg>One-Stop Trips</button>
+ <button data-t="onehop"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="5" cy="18" r="2"/><circle cx="19" cy="6" r="2"/><path d="M7 17c6-1 4-9 10-10"/></svg>Plan a Trip</button>
  <button data-t="airlines"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16v-2l-8-5V3.5a1.5 1.5 0 0 0-3 0V9l-8 5v2l8-2.5V19l-2 1.5V22l3.5-1 3.5 1v-1.5L13 19v-5.5z"/></svg>All Airlines</button>
  <button data-t="airports"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 21s-7-6.2-7-11.5a7 7 0 0 1 14 0C19 14.8 12 21 12 21z"/><circle cx="12" cy="9.5" r="2.5"/></svg>All Airports</button>
  <button data-t="about"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg>Get ID</button>
@@ -741,16 +778,41 @@ static const char* INDEX_HTML = R"HTML(<!DOCTYPE html>
  </section>
 
  <section class="tab" id="onehop">
-  <div class="card"><h2>One-stop trips</h2><p class="sub">Choose where you're leaving from and where you're going. Routely finds every way to get there with exactly one connection, shortest trip first.</p>
-   <div class="hop-form">
-    <div class="field"><label for="hf">From</label><input id="hf" placeholder="SJC" maxlength="4"></div>
-    <span class="hop-arrow">→</span>
-    <div class="field"><label for="ht">To</label><input id="ht" placeholder="LHR" maxlength="4"></div>
-    <button class="alt swap" onclick="swapHop()" title="Swap airports">⇄</button>
-    <button class="go" onclick="oneHop()">Find trips</button>
+  <div class="card"><h2>Plan a trip</h2><p class="sub" id="tripsub">Every way to get there with exactly one connection, shortest trip first.</p>
+   <div class="seg" role="tablist">
+    <button data-mode="one" class="on" onclick="setMode('one')">One way</button><button data-mode="round" onclick="setMode('round')">Round trip</button><button data-mode="multi" onclick="setMode('multi')">Multi-city</button>
    </div>
-   <div class="chips">Try <button class="chip hopchip" data-from="SJC" data-to="LHR">SJC → LHR</button><button class="chip hopchip" data-from="SFO" data-to="CDG">SFO → CDG</button><button class="chip hopchip" data-from="LAX" data-to="NRT">LAX → NRT</button><button class="chip hopchip" data-from="SEA" data-to="FCO">SEA → FCO</button><button class="chip hopchip" data-from="JFK" data-to="SYD">JFK → SYD</button></div>
-   <div id="hopout"></div></div>
+
+   <div class="mode on" id="mode-one">
+    <div class="hop-form">
+     <div class="field"><label for="hf">From</label><input id="hf" placeholder="SJC" maxlength="4"></div>
+     <span class="hop-arrow">→</span>
+     <div class="field"><label for="ht">To</label><input id="ht" placeholder="LHR" maxlength="4"></div>
+     <button class="alt swap" onclick="swapHop()" title="Swap airports">⇄</button>
+     <button class="go" onclick="oneHop()">Find trips</button>
+    </div>
+    <div class="chips">Try <button class="chip hopchip" data-from="SJC" data-to="LHR">SJC → LHR</button><button class="chip hopchip" data-from="SFO" data-to="CDG">SFO → CDG</button><button class="chip hopchip" data-from="LAX" data-to="NRT">LAX → NRT</button><button class="chip hopchip" data-from="SEA" data-to="FCO">SEA → FCO</button><button class="chip hopchip" data-from="JFK" data-to="SYD">JFK → SYD</button></div>
+    <div id="hopout"></div>
+   </div>
+
+   <div class="mode" id="mode-round">
+    <div class="hop-form">
+     <div class="field"><label for="rf">From</label><input id="rf" placeholder="SJC" maxlength="4"></div>
+     <span class="hop-arrow">⇄</span>
+     <div class="field"><label for="rt">To</label><input id="rt" placeholder="CDG" maxlength="4"></div>
+     <button class="go" onclick="roundTrip()">Find round trips</button>
+    </div>
+    <div class="chips">Try <button class="chip rtchip" data-from="SJC" data-to="CDG">SJC ⇄ CDG</button><button class="chip rtchip" data-from="SFO" data-to="HNL">SFO ⇄ HNL</button><button class="chip rtchip" data-from="LAX" data-to="MEX">LAX ⇄ MEX</button><button class="chip rtchip" data-from="SJC" data-to="NRT">SJC ⇄ NRT</button></div>
+    <div id="rtout"></div>
+   </div>
+
+   <div class="mode" id="mode-multi">
+    <div class="mc-stops" id="mcstops"></div>
+    <div class="mc-actions"><button class="alt" id="mcadd" onclick="mcAdd()">+ Add city</button><button class="go" onclick="multiCity()">Plan trip</button></div>
+    <div class="chips">Try <button class="chip mcchip" data-route="SJC LHR CDG SJC">SJC → LHR → CDG → SJC</button><button class="chip mcchip" data-route="SFO NRT ICN SFO">SFO → NRT → ICN → SFO</button><button class="chip mcchip" data-route="LAX MEX CUN LAX">LAX → MEX → CUN → LAX</button></div>
+    <div id="mcout"></div>
+   </div>
+  </div>
  </section>
 
  <section class="tab" id="airlines"><div class="card"><h2>All airlines</h2><p class="sub">Ordered by IATA code. Type in the filter box to search any column.</p><div id="allal"><span class="spin"></span><span class="muted">Loading…</span></div></div></section>
@@ -853,21 +915,25 @@ async function worldLayer(){
   if(WORLD)return WORLD;
   const r=await fetch('https://cdn.jsdelivr.net/npm/world-atlas@2/countries-110m.json');const topo=await r.json();
   WORLD=topojson.feature(topo,topo.objects.countries);return WORLD;}
-async function drawHopMap(j){
-  HOPJ=j;const el=document.getElementById('hopmap');if(!el)return;
-  if(!window.L){el.innerHTML='<p class="muted" style="padding:20px">The map could not load. Check your internet connection.</p>';return;}
-  if(HOPMAP){HOPMAP.remove();HOPMAP=null;}HOPLINES={};
-  const m=L.map(el,{scrollWheelZoom:false,minZoom:1,maxZoom:9,zoomSnap:.25,worldCopyJump:false,attributionControl:true});HOPMAP=m;
+// One clean base map: a starting view FIRST (Leaflet can't draw shapes before it has one), then our own country shapes.
+async function makeMap(el){
+  if(el._map){try{el._map.remove();}catch(e){}el._map=null;}
+  const m=L.map(el,{scrollWheelZoom:false,minZoom:1,maxZoom:9,zoomSnap:.25,worldCopyJump:false,attributionControl:true});
+  m.setView([30,0],2);el._map=m;
   const ac=m.attributionControl;if(ac&&ac.setPrefix)ac.setPrefix(false);
   m.on('click',()=>m.scrollWheelZoom.enable());m.on('mouseout',()=>m.scrollWheelZoom.disable());
-  // ---- world: country shapes drawn by us (no map key needed) ----
   try{const w=await worldLayer();
-    [-360,0,360].forEach(off=>{const g=L.geoJSON(w,{coordsToLatLng:c=>L.latLng(c[1],c[0]+off),
+    [-360,0,360].forEach(off=>{L.geoJSON(w,{coordsToLatLng:c=>L.latLng(c[1],c[0]+off),
       style:{fillColor:'#eeeeee',fillOpacity:1,color:'#ffffff',weight:.8},
       onEachFeature:(f,l)=>{l.bindTooltip(esc(f.properties.name||''),{sticky:true,className:'ctip'});
         l.on({mouseover:e=>e.target.setStyle({fillColor:'#e0e0e0'}),mouseout:e=>e.target.setStyle({fillColor:'#eeeeee'})});}}).addTo(m);});
     if(ac&&ac.addAttribution)ac.addAttribution('Map: <a href="https://www.naturalearthdata.com/">Natural Earth</a>');
   }catch(e){L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:9,attribution:'&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'}).addTo(m);}
+  return m;}
+async function drawHopMap(j){
+  HOPJ=j;const el=document.getElementById('hopmap');if(!el)return;
+  if(!window.L){el.innerHTML='<p class="muted" style="padding:20px">The map could not load. Check your internet connection.</p>';return;}
+  HOPLINES={};const m=await makeMap(el);HOPMAP=m;
   // ---- routes ----
   const S=[j.src.latitude,j.src.longitude],D0=[j.dst.latitude,j.dst.longitude];
   const all=[S];let D=[D0[0],adjLon(D0[1],S[1])];
@@ -930,6 +996,129 @@ async function oneHop(){
 }
 document.querySelectorAll('.hopchip').forEach(c=>c.onclick=()=>{document.getElementById('hf').value=c.dataset.from;document.getElementById('ht').value=c.dataset.to;oneHop();});
 
+// ---------- trip planner: shared helpers ----------
+const SUBS={one:'Every way to get there with exactly one connection, shortest trip first.',
+  round:'There and back: the best nonstop and one-stop options each way. Click an option to see it on the map.',
+  multi:'Visit several cities in order. Routely picks the best flight for each leg; change any leg from its menu.'};
+function setMode(m){
+  document.querySelectorAll('.seg button').forEach(b=>b.classList.toggle('on',b.dataset.mode===m));
+  document.querySelectorAll('.mode').forEach(d=>d.classList.toggle('on',d.id==='mode-'+m));
+  document.getElementById('tripsub').textContent=SUBS[m];
+  const mp=document.querySelector('#mode-'+m+' .rmap, #mode-'+m+' #hopmap');if(mp&&mp._map)setTimeout(()=>mp._map.invalidateSize(),50);}
+async function legOptions(a,b){
+  const j=await api('/api/onehop?from='+encodeURIComponent(a)+'&to='+encodeURIComponent(b));
+  const opts=[];
+  if(j.directExists)opts.push({kind:'nonstop',miles:j.directMiles,airlines:j.directAirlines});
+  const by=new Map();
+  for(const p of j.pairs){if(!by.has(p.via))by.set(p.via,{kind:'stop',via:p.via,viaCity:p.viaCity,viaCountry:p.viaCountry,lat:p.viaLat,lon:p.viaLon,miles:p.miles,combos:[]});
+    by.get(p.via).combos.push(p.airline1+' then '+p.airline2);}
+  opts.push(...by.values());opts.sort((x,y)=>x.miles-y.miles||(x.kind==='nonstop'?-1:1));
+  return {j,opts};}
+function airList(a){return a.length<=3?a.join(', '):a.slice(0,3).join(', ')+' +'+(a.length-3);}
+function optText(o){return o.kind==='nonstop'?`Nonstop · ${airList(o.airlines)}`:`1 stop in ${o.via} (${o.viaCity}) · ${o.combos[0]}${o.combos.length>1?' +'+(o.combos.length-1)+' more':''}`;}
+function optShort(o){return o.kind==='nonstop'?'nonstop':'via '+o.via;}
+function legPoints(j,o){const pts=[[j.src.latitude,j.src.longitude]];if(o&&o.kind==='stop')pts.push([o.lat,o.lon]);pts.push([j.dst.latitude,j.dst.longitude]);return pts;}
+// joins great-circle arcs through a list of points, keeping longitudes continuous across the date line
+function chainArcs(points,startLon){let out=[],nodes=[];let ref=startLon==null?points[0][1]:startLon;
+  for(let i=0;i<points.length-1;i++){let seg=shift(arc(points[i],points[i+1]),i===0?adjLon(points[0][1],ref):out[out.length-1][1]);
+    if(i===0)nodes.push(seg[0]);nodes.push(seg[seg.length-1]);out=out.concat(seg);}
+  return {line:out,nodes};}
+
+// ---------- round trip ----------
+let RT=null;
+async function roundTrip(){
+  const f=val('rf'),t=val('rt');
+  if(!f||!t){out('rtout','<div class="err fade">Enter both airport codes, for example SJC and CDG.</div>');return;}
+  out('rtout',loading);
+  try{const [go,back]=await Promise.all([legOptions(f,t),legOptions(t,f)]);
+    RT={go,back,gi:0,bi:0};renderRT();}catch(e){fail('rtout',e);}}
+function optList(opts,sel,side){
+  if(!opts.length)return '<p class="note">No nonstop or one-stop flights this way.</p>';
+  return '<div class="opts">'+opts.slice(0,8).map((o,i)=>`<div class="opt${i===sel?' on':''}" onclick="pickRT('${side}',${i})">
+    <span class="k">${i+1}</span><span>${esc(optText(o))}${i===0?'<span class="best">Best</span>':''}</span><span class="m">${fmt(o.miles)} mi</span></div>`).join('')+'</div>'+
+    (opts.length>8?`<p class="note">+ ${opts.length-8} more options</p>`:'');}
+function renderRT(){
+  const {go,back,gi,bi}=RT,s=go.j.src,d=go.j.dst,g=go.opts[gi],b=back.opts[bi];
+  let h=`<div class="summary fade"><span class="code">${esc(s.iata)} ⇄ ${esc(d.iata)}</span><div><div class="t">${esc(s.city)} and back from ${esc(d.city)}</div><div class="m">${esc(s.name)} ⇄ ${esc(d.name)}</div></div></div>`;
+  h+=`<div class="answer fade">
+    <div class="pinkn"><b>${g&&b?fmt(g.miles+b.miles)+' mi':'—'}</b><span>Round trip${gi||bi?' · your picks':' · best'}</span></div>
+    <div><b>${g?fmt(g.miles)+' mi':'—'}</b><span>Going · ${g?esc(optShort(g)):'no route'}</span></div>
+    <div><b>${b?fmt(b.miles)+' mi':'—'}</b><span>Returning · ${b?esc(optShort(b)):'no route'}</span></div>
+    <div><b>${fmt(go.opts.length+back.opts.length)}</b><span>Options to choose from</span></div></div>`;
+  if(!g||!b)h+=`<p class="note">There's no nonstop or one-stop route ${!g?'from '+esc(s.iata)+' to '+esc(d.iata):'back from '+esc(d.iata)+' to '+esc(s.iata)} in the OpenFlights data.</p>`;
+  h+=`<div class="rt-cols"><div><div class="h3">Going · ${esc(s.iata)} → ${esc(d.iata)}</div>${optList(go.opts,gi,'go')}</div>
+     <div><div class="h3">Returning · ${esc(d.iata)} → ${esc(s.iata)}</div>${optList(back.opts,bi,'back')}</div></div>`;
+  h+=`<div class="rmap" id="rtmap"></div><p class="note">Pink = going · black dashed = returning. Drag to move, click the map then scroll to zoom.</p>`;
+  out('rtout',h);drawRTMap();}
+function pickRT(side,i){if(side==='go')RT.gi=i;else RT.bi=i;renderRT();}
+async function drawRTMap(){
+  const el=document.getElementById('rtmap');if(!el)return;
+  if(!window.L){el.innerHTML='<p class="muted" style="padding:20px">The map could not load.</p>';return;}
+  const {go,back,gi,bi}=RT,g=go.opts[gi],b=back.opts[bi],m=await makeMap(el);const all=[];
+  if(g){const c=chainArcs(legPoints(go.j,g));L.polyline(c.line,{color:'#c2577d',weight:2.6}).bindTooltip(`<b>Going</b><br>${esc(optText(g))}<br>${fmt(g.miles)} mi`,{sticky:true,className:'ctip'}).addTo(m);
+    all.push(...c.nodes);if(g.kind==='stop')pin(c.nodes[1][0],c.nodes[1][1],g.via,'via',`<b>${esc(g.viaCity)}</b><br>Going connection`).addTo(m);}
+  if(b){const c=chainArcs(legPoints(back.j,b),go.j.dst.longitude);L.polyline(c.line,{color:'#141414',weight:1.6,dashArray:'4 6'}).bindTooltip(`<b>Returning</b><br>${esc(optText(b))}<br>${fmt(b.miles)} mi`,{sticky:true,className:'ctip'}).addTo(m);
+    all.push(...c.nodes);if(b.kind==='stop')pin(c.nodes[1][0],c.nodes[1][1],b.via,'via',`<b>${esc(b.viaCity)}</b><br>Return connection`).addTo(m);}
+  const s=go.j.src,d=go.j.dst,dl=adjLon(d.longitude,s.longitude);
+  pin(s.latitude,s.longitude,s.iata,'',`<b>${esc(s.city)}</b><br>${esc(s.name)}`).addTo(m);
+  pin(d.latitude,dl,d.iata,'',`<b>${esc(d.city)}</b><br>${esc(d.name)}`).addTo(m);
+  all.push([s.latitude,s.longitude],[d.latitude,dl]);
+  m.fitBounds(L.latLngBounds(all),{padding:[50,50],maxZoom:6});}
+
+// ---------- multi-city ----------
+let MC=['','',''],MCR=null;
+function mcDraw(){
+  document.getElementById('mcstops').innerHTML=MC.map((v,i)=>`${i?'<span class="hop-arrow">→</span>':''}<div class="mc-row"><div class="field"><label for="mc${i}">${i===0?'Start':'City '+(i+1)}</label>
+    <input id="mc${i}" class="mcin" data-i="${i}" placeholder="${['SJC','LHR','CDG','SJC','FCO','MAD'][i]}" maxlength="4" value="${esc(v)}"></div>${MC.length>2?`<button class="x" title="Remove" onclick="mcRemove(${i})">×</button>`:''}</div>`).join('');
+  document.querySelectorAll('.mcin').forEach(inp=>{inp.oninput=()=>{MC[+inp.dataset.i]=inp.value;};inp.onkeydown=e=>{if(e.key==='Enter')multiCity();};});
+  document.getElementById('mcadd').style.display=MC.length>=6?'none':'';}
+function mcAdd(){if(MC.length<6){MC.push('');mcDraw();document.getElementById('mc'+(MC.length-1)).focus();}}
+function mcRemove(i){MC.splice(i,1);mcDraw();}
+async function multiCity(){
+  const codes=MC.map(c=>c.trim().toUpperCase());
+  if(codes.some(c=>!c)){out('mcout','<div class="err fade">Fill in every city, or remove the empty ones with ×.</div>');return;}
+  for(let i=1;i<codes.length;i++)if(codes[i]===codes[i-1]){out('mcout',`<div class="err fade">City ${i} and city ${i+1} are both ${esc(codes[i])}. Pick a different next city.</div>`);return;}
+  out('mcout',loading);
+  try{const legs=[];for(let i=0;i<codes.length-1;i++)legs.push([codes[i],codes[i+1]]);
+    const res=await Promise.all(legs.map(([a,b])=>legOptions(a,b)));
+    MCR={legs:res.map(r=>({...r,sel:0}))};renderMC();}catch(e){fail('mcout',e);}}
+function renderMC(){
+  const L2=MCR.legs,chosen=L2.map(l=>l.opts[l.sel]||null),ok=chosen.filter(Boolean);
+  const total=ok.reduce((a,o)=>a+o.miles,0),missing=chosen.length-ok.length;
+  const first=L2[0].j.src,last=L2[L2.length-1].j.dst;
+  let h=`<div class="summary fade"><span class="code">${L2.map(l=>esc(l.j.src.iata)).join(' → ')} → ${esc(last.iata)}</span><div><div class="t">${L2.length} flights · ${L2.length+1} cities</div><div class="m">${esc(first.city)} to ${esc(last.city)}</div></div></div>`;
+  h+=`<div class="answer fade">
+    <div class="pinkn"><b>${fmt(total)} mi</b><span>Total distance${missing?' · incomplete':''}</span></div>
+    <div><b>${L2.length}</b><span>Legs</span></div>
+    <div><b>${ok.filter(o=>o.kind==='nonstop').length}</b><span>Nonstop legs</span></div>
+    <div><b>${ok.filter(o=>o.kind==='stop').length}</b><span>Connections</span></div></div>`;
+  h+='<div class="legs">'+L2.map((l,i)=>{const o=chosen[i],s=l.j.src,d=l.j.dst;
+    return `<div class="leg${o?'':' none'}"><span class="n">Leg ${i+1}</span>
+      <div><div class="codes">${esc(s.iata)} → ${esc(d.iata)}</div><div class="cities">${esc(s.city)} to ${esc(d.city)}</div></div>
+      <div class="pick">${o?`<select onchange="pickMC(${i},this.value)" aria-label="Flight for leg ${i+1}">${l.opts.slice(0,40).map((x,k)=>`<option value="${k}"${k===l.sel?' selected':''}>${esc(optText(x))} · ${fmt(x.miles)} mi</option>`).join('')}</select>`:'No nonstop or one-stop flights for this leg'}</div>
+      <span class="mi">${o?fmt(o.miles)+' mi':'—'}</span></div>`;}).join('')+'</div>';
+  if(missing)h+=`<p class="note">${missing} leg${missing>1?'s have':' has'} no nonstop or one-stop route in the OpenFlights data, so the total leaves ${missing>1?'them':'it'} out.</p>`;
+  h+=`<div class="rmap" id="mcmap"></div><p class="note">Numbers show the order of your stops. Drag to move, click the map then scroll to zoom.</p>`;
+  out('mcout',h);drawMCMap();}
+function pickMC(i,k){MCR.legs[i].sel=+k;renderMC();}
+async function drawMCMap(){
+  const el=document.getElementById('mcmap');if(!el)return;
+  if(!window.L){el.innerHTML='<p class="muted" style="padding:20px">The map could not load.</p>';return;}
+  const m=await makeMap(el),all=[];let lon=null;
+  MCR.legs.forEach((l,i)=>{const o=l.opts[l.sel],s=l.j.src,d=l.j.dst;
+    const pts=o?legPoints(l.j,o):[[s.latitude,s.longitude],[d.latitude,d.longitude]];
+    const c=chainArcs(pts,lon);lon=c.nodes[c.nodes.length-1][1];
+    L.polyline(c.line,o?{color:i%2?'#141414':'#c2577d',weight:2.2}:{color:'#b4473f',weight:1.2,dashArray:'2 6'})
+      .bindTooltip(`<b>Leg ${i+1}: ${esc(s.iata)} → ${esc(d.iata)}</b><br>${o?esc(optText(o))+'<br>'+fmt(o.miles)+' mi':'No route found'}`,{sticky:true,className:'ctip'}).addTo(m);
+    if(o&&o.kind==='stop')pin(c.nodes[1][0],c.nodes[1][1],o.via,'via',`<b>${esc(o.viaCity)}</b><br>Connection on leg ${i+1}`).addTo(m);
+    if(i===0){all.push(c.nodes[0]);pin(c.nodes[0][0],c.nodes[0][1],'1 · '+s.iata,'',`<b>Start: ${esc(s.city)}</b>`).addTo(m);}
+    const e=c.nodes[c.nodes.length-1];all.push(...c.nodes);
+    pin(e[0],e[1],(i+2)+' · '+d.iata,'',`<b>Stop ${i+2}: ${esc(d.city)}</b>`).addTo(m);});
+  m.fitBounds(L.latLngBounds(all),{padding:[50,50],maxZoom:6});}
+document.querySelectorAll('.rtchip').forEach(c=>c.onclick=()=>{document.getElementById('rf').value=c.dataset.from;document.getElementById('rt').value=c.dataset.to;roundTrip();});
+document.querySelectorAll('.mcchip').forEach(c=>c.onclick=()=>{MC=c.dataset.route.split(' ');mcDraw();multiCity();});
+mcDraw();
+
 const loaded={};
 async function show(t){
   document.querySelectorAll('.tabs button[data-t]').forEach(b=>b.classList.toggle('on',b.dataset.t===t));
@@ -944,7 +1133,7 @@ async function show(t){
         <div class="idpill">De Anza Student ID · ${esc(j.studentId)}</div><div class="muted" style="margin-top:8px">CIS 22C · Data Structures &amp; Algorithms</div></div>`);}
   }catch(e){loaded[t]=0;fail(t==='airlines'?'allal':t==='airports'?'allap':'idout',e);}
 }
-const ACT={alc:lookupAirline,apc:lookupAirport,r1:repAirline,r2:repAirport,hf:oneHop,ht:oneHop};
+const ACT={alc:lookupAirline,apc:lookupAirport,r1:repAirline,r2:repAirport,hf:oneHop,ht:oneHop,rf:roundTrip,rt:roundTrip};
 document.querySelectorAll('.tabs button[data-t]').forEach(b=>b.onclick=()=>show(b.dataset.t));
 Object.entries(ACT).forEach(([i,f])=>document.getElementById(i).addEventListener('keydown',e=>{if(e.key==='Enter')f();}));
 document.querySelectorAll('.chip[data-for]').forEach(c=>c.onclick=()=>{const i=c.dataset.for;document.getElementById(i).value=c.textContent;ACT[i]();});
@@ -1045,7 +1234,9 @@ static void handleClient(int fd) {
         respond(fd, 200, JSON, apiAllAirlines());
     } else if (path == "/api/onehop") {
         std::string f = params.count("from") ? params["from"] : "", t = params.count("to") ? params["to"] : "";
-        std::string b = (f.empty() || t.empty()) ? (status = 400, err("Missing ?from= and ?to=")) : apiOneHop(f, t, status);
+        size_t lim = 1500;
+        if (params.count("limit")) { int v = toInt(params["limit"], 1500); if (v > 0 && v < 1500) lim = (size_t)v; }
+        std::string b = (f.empty() || t.empty()) ? (status = 400, err("Missing ?from= and ?to=")) : apiOneHop(f, t, status, lim);
         respond(fd, status, JSON, b);
     } else if (path == "/api/airports") {
         respond(fd, 200, JSON, apiAllAirports());
